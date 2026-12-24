@@ -26,8 +26,14 @@ DISCUSSION_TEMPLATE = (
     "https://www.examtopics.com/discussions/google/view/"
     "{post_id}-exam-associate-cloud-engineer-topic-1-question-{question}-discussion/"
 )
-ANCHOR_POST_ID = 414929
-ANCHOR_QUESTION = 347
+KNOWN_PAIRS = {
+    290: 303702,
+    300: 303708,
+    340: 414922,
+    346: 414928,
+    347: 414929,
+    370: 419697,
+}
 
 
 class RateLimitError(RuntimeError):
@@ -149,33 +155,18 @@ def parse_discussion_page(soup: BeautifulSoup, question_number: int, url: str) -
     return {"number": str(question_number), "text": prompt, "choices": choices, "answer": answer, "url": url}
 
 
-def find_discussion_question(
-    session: requests.Session, question_number: int, predicted_post_id: int,
-    radius: int, delay: float,
-) -> tuple[dict[str, object], int] | None:
-    """Probe nearby post IDs because discussion IDs can skip or drift."""
-    predicted = predicted_post_id
-    ids = [predicted]
-    for distance in range(1, radius + 1):
-        ids.extend((predicted - distance, predicted + distance))
-    for post_id in ids:
-        if post_id < 1:
-            continue
-        url = DISCUSSION_TEMPLATE.format(post_id=post_id, question=question_number)
-        try:
-            response = get_with_backoff(session, url, delay)
-        except RateLimitError:
-            raise
-        except requests.RequestException:
-            continue
-        if response.status_code == 404:
-            continue
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-        item = parse_discussion_page(soup, question_number, url)
-        if item:
-            return item, post_id
-    return None
+def fetch_pair(
+    session: requests.Session, question_number: int, post_id: int, delay: float,
+) -> dict[str, object] | None:
+    """Fetch one exact ID/question pair; None means blank, missing, or mismatch."""
+    if post_id < 1 or question_number < 1:
+        return None
+    url = DISCUSSION_TEMPLATE.format(post_id=post_id, question=question_number)
+    response = get_with_backoff(session, url, delay)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return parse_discussion_page(BeautifulSoup(response.text, "html.parser"), question_number, url)
 
 
 def write_html(path: Path, questions: list[dict[str, object]]) -> None:
@@ -212,68 +203,69 @@ body{font:16px/1.55 system-ui,sans-serif;max-width:900px;margin:2rem auto;paddin
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Save recent public ACE discussion questions to an interactive HTML quiz.")
-    parser.add_argument("--count", type=int, default=50, help="number of question numbers to search after the anchor (default: 50)")
+    parser.add_argument("--count", type=int, default=50, help="number of newest question numbers to search (default: 50)")
     parser.add_argument("--output", type=Path, default=Path("ace_questions.html"), help="output interactive HTML file")
     parser.add_argument("--delay", type=float, default=3.0, help="seconds between candidate URL requests (default: 3)")
-    parser.add_argument("--id-radius", type=int, default=4, help="nearby post IDs to probe around the known ID pattern (default: 4)")
+    parser.add_argument("--id-radius", type=int, default=50, help="maximum paired steps to walk in each direction from each anchor (default: 50)")
     args = parser.parse_args()
     if args.count < 1 or args.delay < 0 or args.id_radius < 0:
         parser.error("--count must be positive; --delay and --id-radius cannot be negative")
 
     session = requests.Session()
     newest_by_number: dict[int, dict[str, object]] = {}
-    # The user supplied this confirmed route. It anchors post-ID drift and
-    # avoids the listing page, whose last-page request can redirect to login.
-    try:
-        anchor_url = DISCUSSION_TEMPLATE.format(post_id=ANCHOR_POST_ID, question=ANCHOR_QUESTION)
-        anchor_response = get_with_backoff(session, anchor_url, args.delay)
-        anchor_response.raise_for_status()
-        anchor = parse_discussion_page(BeautifulSoup(anchor_response.text, "html.parser"), ANCHOR_QUESTION, anchor_url)
-    except (requests.RequestException, RateLimitError) as exc:
-        print(f"Could not load the confirmed anchor discussion URL: {exc}", file=sys.stderr)
-        return 1
-    if not anchor:
-        Path("ExamTopics_anchor_debug.html").write_text(anchor_response.text, encoding="utf-8")
-        title = BeautifulSoup(anchor_response.text, "html.parser").title
-        page_title = title.get_text(" ", strip=True) if title else "(no title)"
-        print(
-            "The confirmed Question #347 page did not contain readable choices. "
-            f"Final URL: {anchor_response.url}; title: {page_title}. "
-            "Saved response to ExamTopics_anchor_debug.html; no quiz was written.",
-            file=sys.stderr,
-        )
-        return 2
-    newest_by_number[ANCHOR_QUESTION] = anchor
 
     def save_progress() -> None:
-        ordered = [newest_by_number[n] for n in sorted(newest_by_number, reverse=True)[:args.count]]
+        ordered = [newest_by_number[n] for n in sorted(newest_by_number, reverse=True)]
         write_html(args.output, ordered)
 
-    # Keep a usable file from the beginning. Each later success replaces it
-    # atomically enough for a normal local HTML output and Ctrl+C can preserve it.
-    save_progress()
-
-    # Search a fixed number of question numbers, regardless of misses, and
-    # persist after each success. This bounds the run and retains partial work.
-    offset = ANCHOR_POST_ID - ANCHOR_QUESTION
-    question_number = ANCHOR_QUESTION + 1
+    # Save every confirmed pair first, then walk both directions from each
+    # anchor. A blank ends that direction; after up and down both end, advance
+    # to the next anchor.
     searched = 0
     rate_limited = False
+    checked: dict[tuple[int, int], dict[str, object] | None] = {}
+
+    def check_and_save(question_number: int, post_id: int) -> dict[str, object] | None:
+        nonlocal searched
+        pair = (question_number, post_id)
+        if pair in checked:
+            return checked[pair]
+        if searched >= args.count:
+            return None
+        item = fetch_pair(session, question_number, post_id, args.delay)
+        checked[pair] = item
+        searched += 1
+        if item:
+            newest_by_number[question_number] = item
+            save_progress()
+            print(f"Found Question #{question_number} (discussion ID {post_id}); saved {len(newest_by_number)} entries.")
+        return item
+
     try:
-        while searched < args.count:
-            result = find_discussion_question(
-                session, question_number, question_number + offset, args.id_radius, args.delay,
-            )
-            searched += 1
-            if result:
-                item, actual_post_id = result
-                newest_by_number[question_number] = item
-                offset = actual_post_id - question_number
-                save_progress()
-                print(f"Found Question #{question_number} (discussion ID {actual_post_id}); saved {len(newest_by_number)} entries.")
-            else:
-                print(f"Question #{question_number}: no matching discussion within ID radius {args.id_radius}.", file=sys.stderr)
-            question_number += 1
+        # Validate and preserve every supplied pair before exploring around it.
+        for question_number, post_id in sorted(KNOWN_PAIRS.items(), reverse=True):
+            if searched >= args.count:
+                break
+            check_and_save(question_number, post_id)
+
+        for question_number, post_id in sorted(KNOWN_PAIRS.items(), reverse=True):
+            if searched >= args.count:
+                break
+            for direction in (1, -1):
+                for step in range(1, args.id_radius + 1):
+                    if searched >= args.count:
+                        break
+                    candidate_question = question_number + direction * step
+                    candidate_post = post_id + direction * step
+                    item = check_and_save(candidate_question, candidate_post)
+                    if item is None:
+                        edge = "upper" if direction > 0 else "lower"
+                        print(
+                            f"Blank at post ID {candidate_post}, Question #{candidate_question}; "
+                            f"{edge} direction ended for anchor ({post_id}, {question_number}).",
+                            file=sys.stderr,
+                        )
+                        break
     except RateLimitError as exc:
         print(str(exc), file=sys.stderr)
         rate_limited = True
@@ -282,7 +274,10 @@ def main() -> int:
         print(f"\nStopped by user after searching {searched} question numbers. Saved {len(newest_by_number)} entries to {args.output.resolve()}.")
         return 130
 
-    newest = [newest_by_number[n] for n in sorted(newest_by_number, reverse=True)[:args.count]]
+    newest = [newest_by_number[n] for n in sorted(newest_by_number, reverse=True)]
+    if not newest:
+        print("No discussion questions were found; no HTML file was written.", file=sys.stderr)
+        return 2
     numbers = [int(q["number"]) for q in newest]
     print(f"Searched {searched} question numbers; saved {len(newest)} found entries (# {min(numbers)} through # {max(numbers)}) to {args.output.resolve()}")
     if rate_limited:
